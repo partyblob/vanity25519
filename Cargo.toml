@@ -5,4 +5,12 @@ edition = "2024"
 
 [dependencies]
 base64 = "0.23.1"
-rand = "0.8.5"
+rand = { version = "0.8.5", features = ["getrandom"] }
+rayon = "1.10"
+opencl3 = "0.12.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
