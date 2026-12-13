@@ -87,6 +87,40 @@ Runs the scalar multiplication and incremental-stepping benchmarks. `--bench-n` 
 
 With no arguments, the program prints a short usage summary. Vanity and long-zero searches use the available logical CPU count and refresh progress in the terminal. Vanity mode reports the closest prefixes found so far and stops when it finds a full match. Benchmark mode exits after printing its measurements.
 
+## How it's fast
+
+Most of the speed comes from doing as little field arithmetic per key as possible. Next comes keeping the hardware's multipliers busy. Last, almost every key is rejected before it is fully encoded.
+
+### Fewer field operations per key
+
+- **Never do a full scalar multiplication per key.** A worker draws one random clamped scalar `k` from the OS CSPRNG, computes `P = k·B` once using a precomputed radix-64 (w = 6) table, and then walks nearby keys. It reseeds from the OS RNG every 1024 batches.
+- **Affine Montgomery arithmetic.** An X25519 public key *is* the `u` coordinate on the Montgomery curve `v² = u³ + A·u² + u`. The engine works there directly in affine coordinates, so there is no Edwards→Montgomery conversion and no projective `Z` to divide out.
+- **"Centre ± j" batches.** Each batch uses a fixed table `T_j = j·8B`. For a centre point `P`, both `P + T_j` (key `k + 8j`) and `P − T_j` (key `k − 8j`) need the same inverse `1/(u_j − u_P)`. One inversion therefore gives **two** keys, each costing just one more multiply and one squaring: `λ± = (±v_j − v_P)/(u_j − u_P)`, `u± = λ±² − A − u_P − u_j`. The sign never has to be applied, because `λ−² = ((v_j + v_P)·inv)²`.
+- **Montgomery batch inversion.** All 2047 slots of a batch (4095 keys) share a single field inversion, which works out to ~3 multiplications per slot. The cost is about 3.5 field operations per key, versus ~11 for stepping a projective Edwards point (about 3× fewer).
+- **Gap-free tiling.** Table slot 0 holds `(2N−1)·8B` and moves the centre forward, so consecutive batches cover the key space with no gaps or overlaps. Stepping by `8B` means every candidate is a distinct, already-clamped X25519 key.
+
+### Keeping the multipliers busy
+
+- **Interleaved inversion chains.** The batch-inversion prefix products are split into 4 independent chains, so successive multiplies do not wait on each other's latency.
+- **AVX2 (CPU).** The 4 chains map one-to-one onto the four 64-bit lanes of AVX2. Field elements are stored in radix 2^25.5 (10 limbs alternating 26/25 bits), so `vpmuludq` computes four 32×32→64 limb products per instruction. The scalar path uses radix 2^51.
+- **GPU kernel (OpenCL, tuned for Intel Xe2 / Arc B-series).** Each work-item runs the same centre ± j batches.
+  - **Radix-2^13 limbs.** Xe2 has no fast 32×32→64 multiply (~7 instructions each), but a 32-bit `mad` with a 16-bit operand issues at nearly full rate. Field elements are therefore 20 signed 13-bit limbs: every limb product is one `mad`, and column sums fit in 32 bits. Inline vISA forces the single-instruction `mad`.
+  - **One level of Karatsuba** in the field multiply (~10% faster).
+  - **Register and memory layout.** The kernel is built with 256 registers per thread and sub-group size 16 to avoid spills. Prefix-product scratch is laid out in sub-group blocks so stores are full cache lines.
+  - **Fused final step.** `λ² − (u_P + A + u_j)` is computed together with extracting the low 48 bits the filter needs.
+
+### Rejecting keys cheaply
+
+- **No Base64 encoding in the hot path.** Matching reads the Base64 characters directly from the raw key bits. Only the first 48 bits (8 characters) feed the filter.
+- **Scalable multi-prefix filter.** An 18-bit (3-character) bitmap rejects most keys with a single load. Survivors are then checked in hash sets of prefixes at the current best depth. The cost per key stays nearly flat whether you search for 1 prefix or 10 000. Case-insensitive and leetspeak matching become an exact compare by mapping each character to a canonical class (`a/A/4`, `e/E/3`, …).
+- **GPU does the coarse pass, host does the exact one.** The GPU applies only a 4-character bitmap and returns survivors as (work-item, batch, slot, low 48 bits). The host runs the exact filter. Only for real hits does it rebuild the private key from the work-item's known starting scalar and verify it with an independent scalar multiplication.
+- **`--find-long` skips public keys.** It scores *private* keys, so public keys are computed only for the rare new records.
+
+### Correctness checks
+
+- `cargo test` compares the engines against RFC 7748 test vectors and against each other.
+- `--gpu-selftest` checks that every key the GPU produces matches the CPU reference and that none are missing.
+
 ## Output and key handling
 
 Public and private keys are printed as standard Base64. Treat the private key as a secret: avoid saving terminal output to shared logs, shell transcripts, or other locations that are not protected. The long-zero mode also prints private keys for its best candidates.
